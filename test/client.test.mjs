@@ -327,3 +327,58 @@ test("a hung request fails fast with a timeout error", async () => {
 
 // Keep the default mock in place for any test added after these.
 globalThis.fetch = defaultFetch;
+
+// --- Regression test for the 2026-12-04 travel0 failure --------------------
+// Same shape as the clothing0 case: the card wallet had never used
+// "Du lịch", so the resolver fell through to the static map — whose
+// travel0 global id belonged to another wallet's copy ("Bank của em",
+// verified live 2026-12-04) and the server rejected it with
+// sync_error_data_invalid_format. The map value is corrected to the
+// card wallet's own id, verified live from its own "Du lịch"
+// transaction (the two Agoda hotel payments, 2026-12-04).
+
+test("resolves a never-used travel category to the card wallet's global id", async () => {
+  await withFetch(async (url, opts = {}) => {
+    let body = {};
+    try { body = opts.body ? JSON.parse(opts.body) : {}; } catch { body = {}; }
+    if (url.endsWith("/category/list")) {
+      return {
+        ok: true,
+        text: async () => JSON.stringify({
+          error: 0,
+          data: {
+            categories: [{
+              _id: "bad45147f84e4a7f9315afef25cc4dde",
+              id: "bad45147f84e4a7f9315afef25cc4dde",
+              name: "Du lịch",
+              metadata: "travel0",
+              type: 2,
+            }],
+          },
+        }),
+      };
+    }
+    if (url.endsWith("/transaction/add")) {
+      lastAddPayload = body;
+      return {
+        ok: true,
+        text: async () => JSON.stringify({ error: 0, msg: "transaction_add_success", data: { _id: "test-id", ...body } }),
+      };
+    }
+    return { ok: true, text: async () => JSON.stringify({ error: 0, data: {} }) };
+  }, async () => {
+    const client = new MoneyloverClient("test-token");
+    const data = await client.addTransaction({
+      walletId: "wallet-1",
+      categoryId: "bad45147f84e4a7f9315afef25cc4dde",
+      amount: 2821479,
+      note: "agoda",
+      date: "2026-12-04",
+    });
+    assert.equal(data._id, "test-id");
+    // travel0's global id from data/category-map.json (corrected
+    // 2026-12-04: the card wallet's own "Du lịch" transaction carries
+    // this id; the previous value belonged to "Bank của em").
+    assert.equal(lastAddPayload.category, "C5E3F1714F06405790720DA2514A1E38");
+  });
+});
