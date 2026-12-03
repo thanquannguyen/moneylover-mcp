@@ -114,7 +114,7 @@ clearly, keep changes focused, and include test evidence where applicable.
 ## Releases
 
 See [Releases](https://github.com/thanquannguyen/moneylover-mcp/releases)
-for published versions. Current release: v0.1.1 (fixes the /transaction/add 524 hang on never-used categories).
+for published versions. Current release: v0.1.2 (corrects the travel category global id for the card wallet).
 
 ## License
 
