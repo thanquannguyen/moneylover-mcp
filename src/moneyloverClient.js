@@ -56,6 +56,28 @@ const parseApiPayload = (payload) => {
   return payload?.data ?? null;
 };
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Transient failures worth one more attempt: gateway timeouts and
+// Cloudflare 524s. The write may still have landed on the server even
+// when the response is lost, so a retry must always check first whether
+// the transaction already exists (see addTransaction).
+const TRANSIENT_HTTP_CODES = new Set([502, 503, 504, 524]);
+const REQUEST_TIMEOUT_MS = 60000;
+const ADD_MAX_ATTEMPTS = 3;
+const ADD_RETRY_DELAYS_MS = [5000, 15000];
+
+const summarizeErrorBody = (text) => {
+  if (!text) return "";
+  // Cloudflare / gateway error pages are full HTML documents; keep only
+  // the title (e.g. "moneylover.me | 524: A timeout occurred") so the
+  // thrown error stays one readable line instead of a dumped page.
+  const title = text.match(/<title[^>]*>([^<]*)<\/title>/i)?.[1]?.trim();
+  if (title) return title;
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > 300 ? `${flat.slice(0, 300)}…` : flat;
+};
+
 function loadCategoryMap() {
   try {
     const dir = dirname(fileURLToPath(import.meta.url));
@@ -74,8 +96,14 @@ const STATIC_MAP = loadCategoryMap();
 // and is never shipped in this repo.
 
 export class MoneyloverClient {
-  constructor(token) {
+  constructor(token, options = {}) {
     this.token = ensureString(token, "token");
+    this.timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? options.timeoutMs
+      : REQUEST_TIMEOUT_MS;
+    this.retryDelaysMs = Array.isArray(options.retryDelaysMs)
+      ? options.retryDelaysMs
+      : ADD_RETRY_DELAYS_MS;
   }
 
   static async getToken(email, password) {
@@ -156,9 +184,13 @@ export class MoneyloverClient {
     for (const entry of Object.values(STATIC_MAP)) {
       if (entry.global_id === input) return input;
     }
-    // Wallet-specific id -> look it up in the user's own transaction
-    // history: a transaction's category object has global _id + the
-    // wallet-specific ids in `categories`.
+    // Wallet-specific id -> look it up in the TARGET wallet's own
+    // transaction history first: a transaction's category object has the
+    // global _id + the wallet-specific ids in `categories`. This is the
+    // only authoritative source per wallet — the same metadata key can
+    // have a different global id in another wallet (e.g. clothing0 is
+    // 29812328… in "Bank của anh" but 4D1E4C51… in "Bank của em"), so a
+    // shared static table must never override the wallet's own history.
     try {
       const wallets = walletId ? [{ _id: walletId }] : [];
       // Only scan the requested wallet by default; callers that pass a
@@ -180,6 +212,28 @@ export class MoneyloverClient {
             }
           }
         }
+      }
+    } catch {
+      // Fall through to the category-list lookup below; a read failure
+      // must not block a write that the caller can still attempt.
+    }
+    // No past transaction in this wallet used the category (e.g. a
+    // first-ever "Quần áo" expense): resolve through the wallet's own
+    // category list, whose entries carry a metadata key (e.g.
+    // "clothing0") that maps to a global id in the static table. (A
+    // wallet-specific id sent as-is makes /transaction/add hang behind
+    // Cloudflare until it 524s.)
+    try {
+      if (walletId) {
+        const cats = await this.getCategories(walletId);
+        const list = Array.isArray(cats?.categories)
+          ? cats.categories
+          : Array.isArray(cats)
+            ? cats
+            : [];
+        const match = list.find((c) => c?._id === input || c?.id === input);
+        const metadata = match?.metadata;
+        if (metadata && STATIC_MAP[metadata]) return STATIC_MAP[metadata].global_id;
       }
     } catch {
       // Fall through to the static metadata lookup below; a read failure
@@ -220,10 +274,51 @@ export class MoneyloverClient {
       longtitude: params.longtitude ?? 0,
       note: typeof params.note === "string" ? params.note : (params.Note ?? ""),
     };
-    return this.#post("/transaction/add", {
-      body: JSON.stringify(payload),
-      headers: { "Content-Type": "application/json" },
-    });
+    // Retry transient gateway failures (502/503/504/524, timeouts): the
+    // server may have applied the write even when its response was lost,
+    // so before each retry check whether the transaction already exists
+    // — a blind retry would double-add it.
+    let lastError;
+    for (let attempt = 0; attempt < ADD_MAX_ATTEMPTS; attempt++) {
+      try {
+        return await this.#post("/transaction/add", {
+          body: JSON.stringify(payload),
+          headers: { "Content-Type": "application/json" },
+        });
+      } catch (error) {
+        lastError = error;
+        const transient =
+          error?.code === "TIMEOUT" || TRANSIENT_HTTP_CODES.has(error?.code);
+        if (!transient || attempt === ADD_MAX_ATTEMPTS - 1) throw error;
+        const existing = await this.#findTransaction(payload).catch(() => null);
+        if (existing) return existing;
+        await sleep(this.retryDelaysMs[attempt] ?? 15000);
+      }
+    }
+    throw lastError;
+  }
+
+  // Look for a transaction that matches a just-attempted add, by wallet,
+  // day, amount and note. Used after a lost response to tell a failed
+  // write apart from one the server applied but never confirmed.
+  async #findTransaction(payload) {
+    const day = payload.displayDate;
+    const txs = await this.getTransactions(payload.account, day, day);
+    const list = Array.isArray(txs?.transactions)
+      ? txs.transactions
+      : Array.isArray(txs)
+        ? txs
+        : [];
+    return (
+      list.find((t) => {
+        const tDay = typeof t?.date === "string" ? t.date.slice(0, 10) : t?.displayDate;
+        return (
+          Number(t?.amount) === Number(payload.amount) &&
+          (t?.note ?? "") === payload.note &&
+          tDay === day
+        );
+      }) ?? null
+    );
   }
 
   async #post(path, { body, headers } = {}) {
@@ -236,14 +331,29 @@ export class MoneyloverClient {
         requestHeaders.set(key, value);
       }
     }
-    const response = await fetch(`${BASE_URL}${path}`, {
-      method: "POST",
-      headers: requestHeaders,
-      body,
-    });
+    let response;
+    try {
+      response = await fetch(`${BASE_URL}${path}`, {
+        method: "POST",
+        headers: requestHeaders,
+        body,
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (error) {
+      if (error?.name === "TimeoutError") {
+        throw new MoneyloverApiError(
+          `Money Lover API request timed out after ${this.timeoutMs}ms: POST ${path} (the server did not answer; the write may not have been applied — verify before retrying)`,
+          { code: "TIMEOUT" },
+        );
+      }
+      throw error;
+    }
     if (!response.ok) {
       const detail = await response.text();
-      throw new Error(`Money Lover API request failed: HTTP ${response.status} - ${detail}`);
+      throw new MoneyloverApiError(
+        `Money Lover API request failed: HTTP ${response.status} - ${summarizeErrorBody(detail)}`,
+        { code: response.status, detail: summarizeErrorBody(detail) },
+      );
     }
     const payload = await readJson(response);
     return parseApiPayload(payload);
