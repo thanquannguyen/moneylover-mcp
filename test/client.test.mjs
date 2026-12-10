@@ -382,3 +382,273 @@ test("resolves a never-used travel category to the card wallet's global id", asy
     assert.equal(lastAddPayload.category, "C5E3F1714F06405790720DA2514A1E38");
   });
 });
+
+// --- Regression tests for the 2026-12-11 Wintel failure --------------------
+// "Hoá đơn điện thoại" (metadata phone0) exists in "Bank của anh" but
+// had never been used there, and phone0 is not in data/category-map.json
+// at all. The old resolver fell through to sending the wallet-specific
+// id as-is, and /transaction/add hung behind Cloudflare until it 524'd
+// (three 60s attempts ≈ 3 minutes of hanging before the client gave
+// up). The resolver now falls back to the wallet's generic category of
+// the same type and reports the substitution, and an id that is not in
+// the wallet at all is rejected instead of being sent.
+
+test("falls back to the generic expense category for an unmapped never-used category", async () => {
+  let addCalls = 0;
+  const seen = [];
+  await withFetch(async (url, opts = {}) => {
+    seen.push(url);
+    let body = {};
+    try { body = opts.body ? JSON.parse(opts.body) : {}; } catch { body = {}; }
+    if (url.endsWith("/transaction/list")) {
+      return {
+        ok: true,
+        text: async () => JSON.stringify({ error: 0, data: { transactions: [] } }),
+      };
+    }
+    if (url.endsWith("/category/list")) {
+      return {
+        ok: true,
+        text: async () => JSON.stringify({
+          error: 0,
+          data: {
+            categories: [
+              {
+                _id: "eca18e1c923f4dd1ab347b229e10f74a",
+                id: "eca18e1c923f4dd1ab347b229e10f74a",
+                name: "Hoá đơn điện thoại",
+                metadata: "phone0",
+                type: 2,
+              },
+              {
+                _id: "a1c0dcf637ce443cbe35c7a056c6da1c",
+                id: "a1c0dcf637ce443cbe35c7a056c6da1c",
+                name: "Các chi phí khác",
+                metadata: "IS_OTHER_EXPENSE",
+                type: 2,
+              },
+            ],
+          },
+        }),
+      };
+    }
+    if (url.endsWith("/transaction/add")) {
+      addCalls += 1;
+      lastAddPayload = body;
+      return {
+        ok: true,
+        text: async () => JSON.stringify({ error: 0, msg: "transaction_add_success", data: { _id: "test-id", ...body } }),
+      };
+    }
+    return { ok: true, text: async () => JSON.stringify({ error: 0, data: {} }) };
+  }, async () => {
+    const client = new MoneyloverClient("test-token");
+    const data = await client.addTransaction({
+      walletId: "wallet-1",
+      categoryId: "eca18e1c923f4dd1ab347b229e10f74a",
+      amount: 10000,
+      note: "wintel",
+      date: "2026-12-08",
+    });
+    assert.equal(data._id, "test-id");
+    // IS_OTHER_EXPENSE's global id from data/category-map.json. The
+    // wallet-specific phone-bill id must never reach /transaction/add.
+    assert.equal(lastAddPayload.category, "FD27695297AF497FBB4BDBFDF63FC447");
+    assert.notEqual(lastAddPayload.category, "eca18e1c923f4dd1ab347b229e10f74a");
+    assert.equal(addCalls, 1);
+    assert.equal(seen.some((u) => u.endsWith("/category/list")), true);
+    assert.equal(data.categoryFallback.requestedId, "eca18e1c923f4dd1ab347b229e10f74a");
+    assert.equal(data.categoryFallback.requestedName, "Hoá đơn điện thoại");
+    assert.equal(data.categoryFallback.usedId, "FD27695297AF497FBB4BDBFDF63FC447");
+    assert.equal(data.categoryFallback.usedName, "Các chi phí khác");
+    assert.match(data.categoryFallback.reason, /phone0/);
+  });
+});
+
+test("falls back to the generic income category for an unmapped never-used income category", async () => {
+  await withFetch(async (url, opts = {}) => {
+    let body = {};
+    try { body = opts.body ? JSON.parse(opts.body) : {}; } catch { body = {}; }
+    if (url.endsWith("/transaction/list")) {
+      return {
+        ok: true,
+        text: async () => JSON.stringify({ error: 0, data: { transactions: [] } }),
+      };
+    }
+    if (url.endsWith("/category/list")) {
+      return {
+        ok: true,
+        text: async () => JSON.stringify({
+          error: 0,
+          data: {
+            categories: [
+              {
+                _id: "prize-wallet-id",
+                id: "prize-wallet-id",
+                name: "Trúng thưởng",
+                metadata: "prize0",
+                type: 1,
+              },
+              {
+                _id: "93bd35fd8255477ead02be7b369cf48d",
+                id: "93bd35fd8255477ead02be7b369cf48d",
+                name: "Thu nhập khác",
+                metadata: "IS_OTHER_INCOME",
+                type: 1,
+              },
+            ],
+          },
+        }),
+      };
+    }
+    if (url.endsWith("/transaction/add")) {
+      lastAddPayload = body;
+      return {
+        ok: true,
+        text: async () => JSON.stringify({ error: 0, msg: "transaction_add_success", data: { _id: "test-id", ...body } }),
+      };
+    }
+    return { ok: true, text: async () => JSON.stringify({ error: 0, data: {} }) };
+  }, async () => {
+    const client = new MoneyloverClient("test-token");
+    const data = await client.addTransaction({
+      walletId: "wallet-1",
+      categoryId: "prize-wallet-id",
+      amount: 500000,
+      note: "prize",
+      date: "2026-12-11",
+    });
+    assert.equal(data._id, "test-id");
+    // IS_OTHER_INCOME's global id from data/category-map.json.
+    assert.equal(lastAddPayload.category, "C6F36B54B99641FF9E3CA1D132F558FF");
+    assert.equal(data.categoryFallback.usedName, "Thu nhập khác");
+  });
+});
+
+test("rejects an unknown category id instead of sending it to the server", async () => {
+  let addCalls = 0;
+  await withFetch(async (url) => {
+    if (url.endsWith("/transaction/list")) {
+      return {
+        ok: true,
+        text: async () => JSON.stringify({ error: 0, data: { transactions: [] } }),
+      };
+    }
+    if (url.endsWith("/category/list")) {
+      return {
+        ok: true,
+        text: async () => JSON.stringify({
+          error: 0,
+          data: {
+            categories: [{
+              _id: "a1c0dcf637ce443cbe35c7a056c6da1c",
+              id: "a1c0dcf637ce443cbe35c7a056c6da1c",
+              name: "Các chi phí khác",
+              metadata: "IS_OTHER_EXPENSE",
+              type: 2,
+            }],
+          },
+        }),
+      };
+    }
+    if (url.endsWith("/transaction/add")) {
+      addCalls += 1;
+      return {
+        ok: true,
+        text: async () => JSON.stringify({ error: 0, data: { _id: "test-id" } }),
+      };
+    }
+    return { ok: true, text: async () => JSON.stringify({ error: 0, data: {} }) };
+  }, async () => {
+    const client = new MoneyloverClient("test-token");
+    await assert.rejects(
+      client.addTransaction({
+        walletId: "wallet-1",
+        categoryId: "deadbeefdeadbeefdeadbeefdeadbeef",
+        amount: 1000,
+        note: "probe",
+        date: "2026-12-11",
+      }),
+      (error) => {
+        assert.equal(error.code, "UNKNOWN_CATEGORY");
+        assert.match(error.message, /Unknown category/);
+        assert.match(error.message, /refusing to send/);
+        return true;
+      },
+    );
+    assert.equal(addCalls, 0);
+  });
+});
+
+test("fallback prefers the wallet's own global id for the generic category", async () => {
+  await withFetch(async (url, opts = {}) => {
+    let body = {};
+    try { body = opts.body ? JSON.parse(opts.body) : {}; } catch { body = {}; }
+    if (url.endsWith("/transaction/list")) {
+      return {
+        ok: true,
+        text: async () => JSON.stringify({
+          error: 0,
+          data: {
+            transactions: [{
+              category: {
+                _id: "WALLET-GENERIC-GLOBAL",
+                metadata: "IS_OTHER_EXPENSE",
+                categories: ["a1c0dcf637ce443cbe35c7a056c6da1c"],
+              },
+            }],
+          },
+        }),
+      };
+    }
+    if (url.endsWith("/category/list")) {
+      return {
+        ok: true,
+        text: async () => JSON.stringify({
+          error: 0,
+          data: {
+            categories: [
+              {
+                _id: "eca18e1c923f4dd1ab347b229e10f74a",
+                id: "eca18e1c923f4dd1ab347b229e10f74a",
+                name: "Hoá đơn điện thoại",
+                metadata: "phone0",
+                type: 2,
+              },
+              {
+                _id: "a1c0dcf637ce443cbe35c7a056c6da1c",
+                id: "a1c0dcf637ce443cbe35c7a056c6da1c",
+                name: "Các chi phí khác",
+                metadata: "IS_OTHER_EXPENSE",
+                type: 2,
+              },
+            ],
+          },
+        }),
+      };
+    }
+    if (url.endsWith("/transaction/add")) {
+      lastAddPayload = body;
+      return {
+        ok: true,
+        text: async () => JSON.stringify({ error: 0, msg: "transaction_add_success", data: { _id: "test-id", ...body } }),
+      };
+    }
+    return { ok: true, text: async () => JSON.stringify({ error: 0, data: {} }) };
+  }, async () => {
+    const client = new MoneyloverClient("test-token");
+    const data = await client.addTransaction({
+      walletId: "wallet-1",
+      categoryId: "eca18e1c923f4dd1ab347b229e10f74a",
+      amount: 10000,
+      note: "wintel",
+      date: "2026-12-08",
+    });
+    assert.equal(data._id, "test-id");
+    // The wallet's own history says its generic expense category is
+    // WALLET-GENERIC-GLOBAL — that must win over the static map, the
+    // same way the wallet's own history wins for any other category.
+    assert.equal(lastAddPayload.category, "WALLET-GENERIC-GLOBAL");
+    assert.equal(data.categoryFallback.usedId, "WALLET-GENERIC-GLOBAL");
+  });
+});
