@@ -32,7 +32,7 @@ MoneyLover provides no official public API. This server uses the unofficial web 
 ## Features
 
 - Wallet, category, and transaction retrieval.
-- Transaction creation, with category identifiers resolved to the global form required by the transaction endpoint.
+- Transaction creation, with category identifiers resolved to the global form required by the transaction endpoint. A category that exists in the wallet but cannot be mapped to a global id (for example one the wallet never used, whose metadata is not in the shipped table) falls back to the wallet's generic category of the same type ("Các chi phí khác" / "Thu nhập khác") and the response reports the substitution under `categoryFallback`; an unknown category id is rejected instead of being sent, because an unmapped wallet-specific id hangs the transaction endpoint.
 - Token caching with automatic refresh on expiry, when environment credentials are supplied.
 
 ## Quick start
