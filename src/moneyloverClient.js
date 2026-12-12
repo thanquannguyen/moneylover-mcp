@@ -58,6 +58,15 @@ const parseApiPayload = (payload) => {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Attach the category-fallback report to a created (or found)
+// transaction so callers can see that a generic category was
+// substituted. Returns the data unchanged when there was no fallback.
+const withFallback = (data, fallback) => {
+  if (!fallback) return data;
+  if (data && typeof data === "object") return { ...data, categoryFallback: fallback };
+  return { categoryFallback: fallback };
+};
+
 // Transient failures worth one more attempt: gateway timeouts and
 // Cloudflare 524s. The write may still have landed on the server even
 // when the response is lost, so a retry must always check first whether
@@ -178,11 +187,28 @@ export class MoneyloverClient {
   // /transaction/add. Wallet-specific identifiers returned by
   // /category/list are translated via the caller's transaction history,
   // where each category object carries its global identifier.
+  //
+  // A category that exists in the wallet but has never been used there
+  // (e.g. "Hoá đơn điện thoại", metadata phone0, first used 2026-12-11)
+  // has no history entry, and its metadata may not be in the static
+  // table either. The old code then sent the wallet-specific id as-is,
+  // which makes /transaction/add hang behind Cloudflare until it 524s.
+  // The resolver now never does that: an unmapped category falls back
+  // to the wallet's generic category of the same type ("Các chi phí
+  // khác" / "Thu nhập khác"), and an id that is not in the wallet at
+  // all is rejected with a clear error instead of being sent.
   async resolveCategoryId(walletId, categoryId) {
+    return (await this.#resolveCategory(walletId, categoryId)).id;
+  }
+
+  // Same as resolveCategoryId, but also reports when the requested
+  // category could not be used as-is and a generic one was substituted.
+  // `fallback` is null when the requested category resolved directly.
+  async #resolveCategory(walletId, categoryId) {
     const input = ensureString(categoryId, "categoryId");
     // Already a global id (values in the static table) — use as-is.
     for (const entry of Object.values(STATIC_MAP)) {
-      if (entry.global_id === input) return input;
+      if (entry.global_id === input) return { id: input, fallback: null };
     }
     // Wallet-specific id -> look it up in the TARGET wallet's own
     // transaction history first: a transaction's category object has the
@@ -191,60 +217,105 @@ export class MoneyloverClient {
     // have a different global id in another wallet (e.g. clothing0 is
     // 29812328… in "Bank của anh" but 4D1E4C51… in "Bank của em"), so a
     // shared static table must never override the wallet's own history.
-    try {
-      const wallets = walletId ? [{ _id: walletId }] : [];
-      // Only scan the requested wallet by default; callers that pass a
-      // walletId get a fast, scoped lookup.
-      for (const w of wallets) {
-        for (const [startDate, endDate] of [
-          ["2025-01-01", "2026-12-31"],
-        ]) {
-          const txs = await this.getTransactions(w._id, startDate, endDate);
-          const list = Array.isArray(txs?.transactions)
-            ? txs.transactions
-            : Array.isArray(txs)
-              ? txs
-              : [];
-          for (const t of list) {
-            const cat = t.category || {};
-            if (cat._id && Array.isArray(cat.categories) && cat.categories.includes(input)) {
-              return cat._id;
-            }
-          }
+    const history = await this.#walletTransactions(walletId).catch(() => []);
+    const fromHistory = (id) => {
+      for (const t of history) {
+        const cat = t.category || {};
+        if (cat._id && Array.isArray(cat.categories) && cat.categories.includes(id)) {
+          return cat._id;
         }
       }
-    } catch {
-      // Fall through to the category-list lookup below; a read failure
-      // must not block a write that the caller can still attempt.
-    }
+      return null;
+    };
+    const historyId = fromHistory(input);
+    if (historyId) return { id: historyId, fallback: null };
     // No past transaction in this wallet used the category (e.g. a
     // first-ever "Quần áo" expense): resolve through the wallet's own
     // category list, whose entries carry a metadata key (e.g.
-    // "clothing0") that maps to a global id in the static table. (A
-    // wallet-specific id sent as-is makes /transaction/add hang behind
-    // Cloudflare until it 524s.)
-    try {
-      if (walletId) {
-        const cats = await this.getCategories(walletId);
-        const list = Array.isArray(cats?.categories)
-          ? cats.categories
-          : Array.isArray(cats)
-            ? cats
-            : [];
-        const match = list.find((c) => c?._id === input || c?.id === input);
-        const metadata = match?.metadata;
-        if (metadata && STATIC_MAP[metadata]) return STATIC_MAP[metadata].global_id;
+    // "clothing0") that maps to a global id in the static table.
+    const list = await this.#walletCategories(walletId).catch(() => []);
+    const match =
+      list.find((c) => c?._id === input || c?.id === input || c?.metadata === input) ?? null;
+    if (match) {
+      if (match.metadata && STATIC_MAP[match.metadata]) {
+        return { id: STATIC_MAP[match.metadata].global_id, fallback: null };
       }
-    } catch {
-      // Fall through to the static metadata lookup below; a read failure
-      // must not block a write that the caller can still attempt.
+      // The category exists in the wallet but its metadata is not
+      // mapped (e.g. phone0). Fall back to the wallet's generic
+      // category of the same type, resolved the same history-first way
+      // so the wallet's own global id wins when it used the generic
+      // category before. Never send the wallet-specific id as-is: the
+      // server hangs on it.
+      const type = match.type;
+      if (type !== 1 && type !== 2) {
+        throw new MoneyloverApiError(
+          `Cannot resolve category "${match.name ?? input}" in wallet ${walletId}: the wallet's category entry has no type, so no generic fallback can be chosen`,
+          { code: "UNKNOWN_CATEGORY" },
+        );
+      }
+      const genericMetadata = type === 1 ? "IS_OTHER_INCOME" : "IS_OTHER_EXPENSE";
+      const genericEntry = list.find((c) => c?.metadata === genericMetadata) ?? null;
+      if (!genericEntry) {
+        throw new MoneyloverApiError(
+          `Cannot resolve category "${match.name ?? input}" in wallet ${walletId}: its metadata is not mapped and the wallet has no generic category to fall back to`,
+          { code: "UNKNOWN_CATEGORY" },
+        );
+      }
+      const genericWalletId = genericEntry._id ?? genericEntry.id;
+      const genericId =
+        (genericWalletId ? fromHistory(genericWalletId) : null) ??
+        STATIC_MAP[genericMetadata]?.global_id ??
+        null;
+      if (!genericId) {
+        throw new MoneyloverApiError(
+          `Cannot resolve category "${match.name ?? input}" in wallet ${walletId}: the generic fallback category could not be resolved either`,
+          { code: "UNKNOWN_CATEGORY" },
+        );
+      }
+      return {
+        id: genericId,
+        fallback: {
+          requestedId: input,
+          requestedName: match.name ?? null,
+          usedId: genericId,
+          usedName: genericEntry.name ?? null,
+          reason:
+            `category "${match.name ?? input}" (metadata ${match.metadata ?? "none"}) ` +
+            `is not mapped to a global id; used the wallet's generic ` +
+            `"${genericEntry.name ?? genericMetadata}" category instead`,
+        },
+      };
     }
     // Static lookup by metadata is only possible when the caller passes
     // a metadata string (e.g. "shopping0") instead of an id.
-    if (STATIC_MAP[input]) return STATIC_MAP[input].global_id;
-    // Unknown id: send it as-is (the server may still accept it, e.g.
-    // if it is already a global id not in the shipped table).
-    return input;
+    if (STATIC_MAP[input]) return { id: STATIC_MAP[input].global_id, fallback: null };
+    // Unknown id: refuse to send it. An unmapped wallet-specific id
+    // makes /transaction/add hang behind Cloudflare until it 524s, so
+    // failing fast with a clear error is strictly better than trying.
+    throw new MoneyloverApiError(
+      `Unknown category "${input}" in wallet ${walletId}: not in the wallet's category list, not a known global id, and not a known metadata key — refusing to send it to /transaction/add because an unmapped wallet-specific id hangs the server`,
+      { code: "UNKNOWN_CATEGORY" },
+    );
+  }
+
+  // Wallet transaction history as a plain array, whatever shape the API
+  // returns. Callers treat a failed read as "no history", never as a
+  // reason to block a write.
+  async #walletTransactions(walletId) {
+    if (!walletId) return [];
+    const txs = await this.getTransactions(walletId, "2025-01-01", "2026-12-31");
+    if (Array.isArray(txs?.transactions)) return txs.transactions;
+    if (Array.isArray(txs)) return txs;
+    return [];
+  }
+
+  // Wallet category list as a plain array, whatever shape the API returns.
+  async #walletCategories(walletId) {
+    if (!walletId) return [];
+    const cats = await this.getCategories(walletId);
+    if (Array.isArray(cats?.categories)) return cats.categories;
+    if (Array.isArray(cats)) return cats;
+    return [];
   }
 
   async addTransaction(params) {
@@ -253,7 +324,8 @@ export class MoneyloverClient {
     }
     const walletId = ensureString(params.walletId ?? params.WalletID, "walletId");
     const rawCategory = ensureString(params.categoryId ?? params.CategoryID, "categoryId");
-    const category = await this.resolveCategoryId(walletId, rawCategory);
+    const { id: category, fallback: categoryFallback } =
+      await this.#resolveCategory(walletId, rawCategory);
     const rawAmount = params.amount ?? params.Amount;
     const amount = typeof rawAmount === "number" ? rawAmount : Number(ensureString(String(rawAmount), "amount"));
     if (!Number.isFinite(amount)) throw new Error("amount must be a number");
@@ -281,17 +353,18 @@ export class MoneyloverClient {
     let lastError;
     for (let attempt = 0; attempt < ADD_MAX_ATTEMPTS; attempt++) {
       try {
-        return await this.#post("/transaction/add", {
+        const data = await this.#post("/transaction/add", {
           body: JSON.stringify(payload),
           headers: { "Content-Type": "application/json" },
         });
+        return withFallback(data, categoryFallback);
       } catch (error) {
         lastError = error;
         const transient =
           error?.code === "TIMEOUT" || TRANSIENT_HTTP_CODES.has(error?.code);
         if (!transient || attempt === ADD_MAX_ATTEMPTS - 1) throw error;
         const existing = await this.#findTransaction(payload).catch(() => null);
-        if (existing) return existing;
+        if (existing) return withFallback(existing, categoryFallback);
         await sleep(this.retryDelaysMs[attempt] ?? 15000);
       }
     }

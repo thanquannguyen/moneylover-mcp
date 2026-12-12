@@ -163,7 +163,7 @@ export function createMoneyloverServer() {
 
   server.registerTool("add_transaction", {
     title: "Add Transaction",
-    description: "Create a new transaction in a wallet. categoryId may be a wallet-specific id from get_categories or a global category id; it is translated to the global id the current API expects.",
+    description: "Create a new transaction in a wallet. categoryId may be a wallet-specific id from get_categories or a global category id; it is translated to the global id the current API expects. If the category exists in the wallet but cannot be mapped to a global id (e.g. never used there), the wallet's generic category of the same type is used instead and the response reports it under categoryFallback. An unknown category id is rejected instead of being sent to the server.",
     inputSchema: {
       ...tokenArgument,
       walletId: z.string().min(1).describe("Wallet identifier"),
