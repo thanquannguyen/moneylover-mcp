@@ -14,11 +14,24 @@ import { promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { MoneyloverClient } from "./moneyloverClient.js";
+import { MobileMoneyloverClient } from "./mobileClient.js";
 
 const CACHE_DIR = join(homedir(), ".moneylover-mcp");
 
 function cachePath(email) {
   return join(CACHE_DIR, Buffer.from(email, "utf8").toString("base64url") + ".json");
+}
+
+// Mobile and web tokens are separate caches: each backend rejects the
+// other's token. The mobile cache matches scripts/refresh_token_revo.py.
+function mobileCachePath(email) {
+  return join(CACHE_DIR, Buffer.from(email, "utf8").toString("base64url") + ".revo.json");
+}
+
+function mobileClientCredentials() {
+  const client = process.env.MONEYLOVER_MOBILE_CLIENT;
+  const secret = process.env.MONEYLOVER_MOBILE_SECRET;
+  return client && secret ? { client, secret } : null;
 }
 
 async function readCachedToken(email) {
@@ -33,6 +46,24 @@ async function readCachedToken(email) {
 async function writeCachedToken(email, token) {
   await fs.mkdir(CACHE_DIR, { recursive: true, mode: 0o700 });
   await fs.writeFile(cachePath(email), JSON.stringify({ token }), { mode: 0o600 });
+}
+
+async function readCachedMobileToken(email) {
+  try {
+    const data = JSON.parse(await fs.readFile(mobileCachePath(email), "utf8"));
+    return data.token || null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeCachedMobileTokens(email, tokens) {
+  await fs.mkdir(CACHE_DIR, { recursive: true, mode: 0o700 });
+  await fs.writeFile(
+    mobileCachePath(email),
+    JSON.stringify({ token: tokens.token, refreshToken: tokens.refreshToken ?? null }),
+    { mode: 0o600 },
+  );
 }
 
 function envCredentials() {
@@ -59,7 +90,57 @@ async function resolveToken(explicitToken) {
   throw new Error("No token available: pass a token argument, set MONEYLOVER_TOKEN, or set EMAIL (+PASSWORD for login/refresh)");
 }
 
+// Backend order: mobile (Android/revoapi) first, web as fallback. The
+// web backend can be down (HTTP 502) while the mobile backend stays
+// up. An explicit token argument keeps the old web behaviour, since a
+// caller-supplied token is a web token.
 async function runWithClient(explicitToken, fn) {
+  if (explicitToken || process.env.MONEYLOVER_TOKEN) {
+    return runWithWebClient(explicitToken, fn);
+  }
+  const mobile = mobileClientCredentials();
+  const creds = envCredentials();
+  const email = creds?.email ?? process.env.EMAIL;
+  if (mobile && email) {
+    try {
+      return await runWithMobileClient(mobile, creds, email, fn);
+    } catch (error) {
+      // Fall through to the web backend only when it could plausibly
+      // succeed: no credentials for web login means nothing to fall
+      // back to, so surface the mobile error.
+      if (!creds) throw error;
+    }
+  }
+  return runWithWebClient(explicitToken, fn);
+}
+
+async function runWithMobileClient(mobile, creds, email, fn) {
+  let token = await readCachedMobileToken(email);
+  if (!token) {
+    if (!creds) throw new Error("No cached mobile token and no EMAIL/PASSWORD to log in");
+    const tokens = await MobileMoneyloverClient.getTokens(
+      creds.email, creds.password, mobile.client, mobile.secret,
+    );
+    await writeCachedMobileTokens(email, tokens);
+    token = tokens.token;
+  }
+  try {
+    return await fn(new MobileMoneyloverClient(token, { client: mobile.client }));
+  } catch (error) {
+    const isExpired = error?.code === 706 || error?.code === 717 ||
+      /oauth expire|not authorized|token_device_not_found/i.test(error?.message || "");
+    if (isExpired && creds) {
+      const tokens = await MobileMoneyloverClient.getTokens(
+        creds.email, creds.password, mobile.client, mobile.secret,
+      );
+      await writeCachedMobileTokens(email, tokens);
+      return await fn(new MobileMoneyloverClient(tokens.token, { client: mobile.client }));
+    }
+    throw error;
+  }
+}
+
+async function runWithWebClient(explicitToken, fn) {
   let token = await resolveToken(explicitToken);
   try {
     return await fn(new MoneyloverClient(token));
@@ -100,9 +181,15 @@ export function createMoneyloverServer() {
     },
   }, async ({ email, password }) => {
     try {
+      const mobile = mobileClientCredentials();
+      if (mobile) {
+        const tokens = await MobileMoneyloverClient.getTokens(email, password, mobile.client, mobile.secret);
+        await writeCachedMobileTokens(email, tokens);
+        return formatSuccess({ ok: true, backend: "mobile", note: "Mobile token cached locally; subsequent calls can omit the token when EMAIL is set." });
+      }
       const token = await MoneyloverClient.getToken(email, password);
       await writeCachedToken(email, token);
-      return formatSuccess({ ok: true, note: "Token cached locally; subsequent calls can omit the token when EMAIL is set." });
+      return formatSuccess({ ok: true, backend: "web", note: "Token cached locally; subsequent calls can omit the token when EMAIL is set." });
     } catch (error) {
       return formatError(error);
     }
@@ -184,6 +271,23 @@ export function createMoneyloverServer() {
         with: payload.with,
       }));
       return formatSuccess(data ?? {});
+    } catch (error) {
+      return formatError(error);
+    }
+  });
+
+  server.registerTool("delete_transaction", {
+    title: "Delete Transaction",
+    description: "Delete a transaction by id (mobile backend sync push with delete flag, verified on read-back).",
+    inputSchema: { ...tokenArgument, transactionId: z.string().min(1) },
+  }, async ({ token, transactionId }) => {
+    try {
+      return formatSuccess(await runWithClient(token, (c) => {
+        if (typeof c.deleteTransaction !== "function") {
+          throw new Error("delete_transaction needs the mobile backend: set MONEYLOVER_MOBILE_CLIENT/SECRET and EMAIL");
+        }
+        return c.deleteTransaction(transactionId);
+      }));
     } catch (error) {
       return formatError(error);
     }
