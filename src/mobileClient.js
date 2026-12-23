@@ -186,23 +186,49 @@ export class MobileMoneyloverClient {
     return payload?.data ?? null;
   }
 
+  // Pulls must be paginated with last_update: 0. An empty-body pull is
+  // silently truncated to the oldest ~2825 transactions (verified
+  // 2026-12-24: newly pushed transactions were missing from it while
+  // present in the paginated pull, so write verification failed even
+  // though the push had landed). limit above 300 is rejected as
+  // invalid params. The paginated pull returns non-deleted items only.
+  async #pullAll(path) {
+    const items = [];
+    const seen = new Set();
+    for (let skip = 0; ; skip += 300) {
+      const page = (await this.#post(path, {
+        last_update: 0,
+        skip,
+        limit: 300,
+        av: Number(APP_VERSION),
+        pl: 1,
+      })) ?? [];
+      for (const item of page) {
+        if (item?._id && seen.has(item._id)) continue;
+        if (item?._id) seen.add(item._id);
+        items.push(item);
+      }
+      if (page.length < 300) return items;
+    }
+  }
+
   async #pullAccounts() {
     if (!this._accounts) {
-      this._accounts = (await this.#post("/sync/pull/account")) ?? [];
+      this._accounts = await this.#pullAll("/sync/pull/account");
     }
     return this._accounts;
   }
 
   async #pullCategories() {
     if (!this._categories) {
-      this._categories = (await this.#post("/sync/pull/category/v2")) ?? [];
+      this._categories = await this.#pullAll("/sync/pull/category/v2");
     }
     return this._categories;
   }
 
   async #pullTransactions() {
     if (!this._transactions) {
-      this._transactions = (await this.#post("/sync/pull/transaction/v2")) ?? [];
+      this._transactions = await this.#pullAll("/sync/pull/transaction/v2");
     }
     return this._transactions;
   }
@@ -336,6 +362,7 @@ export class MobileMoneyloverClient {
       er: existing.exclude_report ?? false,
       f: 3,
       gid,
+      isDelete: true,
       im: existing.images ?? [],
       md: existing.metadata ?? "{}",
       mr: existing.mark_report ?? false,
@@ -356,11 +383,50 @@ export class MobileMoneyloverClient {
   }
 
   async #pushTransactions(items) {
-    return this.#post("/sync/push/transaction/v2", {
-      data: JSON.stringify({ d: items }),
-      av: Number(APP_VERSION),
-      pl: 1,
+    const response = await fetch(`${REVO_BASE_URL}/sync/push/transaction/v2`, {
+      method: "POST",
+      headers: {
+        ...MobileMoneyloverClient.#appHeaders(this.client, this.token),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        data: JSON.stringify({ d: items }),
+        av: Number(APP_VERSION),
+        pl: 1,
+      }),
+      signal: AbortSignal.timeout(this.timeoutMs),
     });
+    const text = await response.text();
+    let payload;
+    try {
+      payload = text ? JSON.parse(text) : {};
+    } catch {
+      throw new MoneyloverApiError(
+        "Failed to parse JSON response from /sync/push/transaction/v2",
+        { code: response.status },
+      );
+    }
+    if (!response.ok || payload?.status === false) {
+      throw new MoneyloverApiError(
+        payload?.message || `Mobile API request failed: HTTP ${response.status} - /sync/push/transaction/v2`,
+        { code: payload?.error ?? response.status, detail: payload },
+      );
+    }
+    // The push answer is {status, data: [{gid, syncFlag}], failedItems};
+    // a gid in failedItems or missing from data means it did not land.
+    const failed = new Set(
+      (payload?.failedItems ?? []).map((i) => i?.gid ?? i),
+    );
+    const accepted = new Set((payload?.data ?? []).map((i) => i?.gid));
+    for (const item of items) {
+      if (failed.has(item.gid) || !accepted.has(item.gid)) {
+        throw new MoneyloverApiError(
+          `Push of transaction ${item.gid} was not accepted by the server`,
+          { code: "PUSH_REJECTED", detail: payload },
+        );
+      }
+    }
+    return payload.data;
   }
 }
 

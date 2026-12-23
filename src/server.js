@@ -107,8 +107,15 @@ async function runWithClient(explicitToken, fn) {
     } catch (error) {
       // Fall through to the web backend only when it could plausibly
       // succeed: no credentials for web login means nothing to fall
-      // back to, so surface the mobile error.
-      if (!creds) throw error;
+      // back to, so surface the mobile error. A mobile write that may
+      // already have landed (unverified/rejected push) or a request
+      // error (unknown category, not found) must never be retried on
+      // the web backend, or it could duplicate the transaction.
+      const noFallback = [
+        "PUSH_NOT_VERIFIED", "PUSH_REJECTED", "DELETE_NOT_VERIFIED",
+        "UNKNOWN_CATEGORY", "NOT_FOUND",
+      ];
+      if (!creds || noFallback.includes(error?.code)) throw error;
     }
   }
   return runWithWebClient(explicitToken, fn);

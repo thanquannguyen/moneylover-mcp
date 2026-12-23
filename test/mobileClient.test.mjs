@@ -78,7 +78,40 @@ test("deleteTransaction pushes delete flag and verifies", async () => {
   });
   const result = await client().deleteTransaction(added._id);
   assert.equal(lastPush[0].f, 3);
+  assert.equal(lastPush[0].isDelete, true);
   assert.equal(result.deleted, added._id);
+});
+
+test("pulls paginate with last_update 0 until a short page", async () => {
+  const calls = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, opts = {}) => {
+    const body = JSON.parse(opts.body || "{}");
+    calls.push(body);
+    const reply = (data) => ({
+      ok: true, status: 200,
+      text: async () => JSON.stringify({ status: true, data }),
+    });
+    if (url.endsWith("/sync/pull/account")) return reply(accounts);
+    if (url.endsWith("/sync/pull/transaction/v2")) {
+      const page = Array.from({ length: body.skip === 0 ? 300 : 2 }, (_, i) => ({
+        _id: `p${body.skip + i}`, note: "x", amount: 1,
+        displayDate: "2026-12-01T00:00:00.000Z", isDelete: false,
+        account: { _id: "bank" }, category: { _id: "cat-salary", type: 1 },
+      }));
+      return reply(page);
+    }
+    return reply([]);
+  };
+  try {
+    const wallets = await client().getWallets();
+    assert.equal(wallets[0].balance, 302);
+    const pulls = calls.filter((b) => b.limit === 300);
+    assert.deepEqual(pulls.map((b) => b.skip), [0, 0, 300]);
+    assert.ok(pulls.every((b) => b.last_update === 0));
+  } finally {
+    globalThis.fetch = original;
+  }
 });
 
 test("unknown category is rejected instead of pushed", async () => {
