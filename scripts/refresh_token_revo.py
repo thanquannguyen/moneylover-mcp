@@ -19,9 +19,11 @@ The mobile login flow, reverse-engineered from the apps' traffic:
    ``Authorization: Bearer <request_token>`` and a JSON body
    ``{"email": ..., "password": ..., "grant_type": "password"}``
    -> ``access_token`` + ``refresh_token`` (7-day access token).
-3. Verify with ``POST https://revoapi.moneylover.me/api/user/info``
-   using ``Authorization: Bearer <access_token>`` plus ``client``,
-   ``apiversion``, ``platform`` and ``appversion`` headers.
+3. Verify with ``POST https://revoapi.moneylover.me/api/sync/pull/account``
+   using ``Authorization: Bearer <access_token>`` plus the app headers
+   ``client``, ``apiversion: 4``, ``dataformat: json``, ``platform: 1``
+   and ``appversion: <versionCode>``. The mobile backend is sync-based:
+   there is no ``/user/info`` or ``/wallet/list`` on it.
 
 Tokens are cached in ``~/.moneylover-mcp/<base64url(email)>.revo.json``
 (mode 600), separate from the web token cache because each backend
@@ -58,9 +60,12 @@ REVO_BASE_URL = "https://revoapi.moneylover.me/api"
 CACHE_DIR = Path.home() / ".moneylover-mcp"
 
 DEFAULT_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36",
+    # The oauth host sits behind Cloudflare bot rules; a browser-like or
+    # python-urllib signature gets error 1010. The app itself is OkHttp.
+    "User-Agent": "okhttp/4.12.0",
     "Accept": "application/json",
+    "Accept-Encoding": "identity",
+    "Connection": "close",
 }
 
 
@@ -120,11 +125,15 @@ def _post_json(url: str, *, headers=None, data: bytes | None = None) -> dict:
 
 
 def mobile_headers(client: str, token: str | None = None) -> dict:
+    # Header values the Android app sends on every request
+    # (db/sync/item/j.createRequest in the APK): apiversion 4,
+    # platform 1 = Android, appversion = versionCode.
     headers = {
         "client": client,
-        "apiversion": "5",
-        "platform": "android",
-        "appversion": "8.98.0",
+        "apiversion": "4",
+        "dataformat": "json",
+        "platform": "1",
+        "appversion": "7150",
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -135,20 +144,22 @@ def fetch_tokens(email: str, password: str, client: str, secret: str) -> dict:
     basic = base64.b64encode(f"{client}:{secret}".encode("utf-8")).decode("ascii")
     payload = _post_json(
         f"{OAUTH_URL}/request-token",
-        headers={"Authorization": f"Basic {basic}"},
-        data=b"",
+        headers={**mobile_headers(client), "Authorization": f"Basic {basic}",
+                 "Content-Type": "application/json"},
+        data=b"{}",
     )
     request_token = payload.get("request_token") or (payload.get("data") or {}).get("request_token")
     if not request_token:
         code = payload.get("code") or payload.get("message") or payload
         raise RuntimeError(f"request-token failed: {code}")
 
-    body = json.dumps(
-        {"email": email, "password": password, "grant_type": "password"}
-    ).encode("utf-8")
+    # The app posts only email/password; adding grant_type makes the
+    # server reject the exchange with OauthErrorClientSecretNotValidate.
+    body = json.dumps({"email": email, "password": password}).encode("utf-8")
     token_payload = _post_json(
         f"{OAUTH_URL}/token",
         headers={
+            **mobile_headers(client),
             "Authorization": f"Bearer {request_token}",
             "Content-Type": "application/json",
         },
@@ -161,15 +172,19 @@ def fetch_tokens(email: str, password: str, client: str, secret: str) -> dict:
 
 
 def verify_token(client: str, token: str) -> None:
+    # The mobile backend has no /user/info or /wallet/list; it is
+    # sync-based. Pulling the account list is the cheapest proof the
+    # token works.
     payload = _post_json(
-        f"{REVO_BASE_URL}/user/info",
+        f"{REVO_BASE_URL}/sync/pull/account",
         headers={**mobile_headers(client, token), "Content-Type": "application/json"},
         data=b"{}",
     )
     error = payload.get("error", payload.get("e", 0))
     if error or payload.get("status") is False:
         raise RuntimeError(
-            f"revoapi user/info rejected the token: {payload.get('message') or payload}"
+            f"revoapi sync/pull/account rejected the token: "
+            f"{payload.get('message') or payload}"
         )
 
 
